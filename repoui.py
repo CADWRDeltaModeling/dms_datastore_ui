@@ -56,7 +56,8 @@ from dvue.session_persistence import (
     SessionManager,
     snapshot as _snapshot,
     restore as _restore,
-    restore_ui as _restore_ui,
+    restore_ui_before_render as _restore_ui_before_render,
+    restore_ui_after_render as _restore_ui_after_render,
     attach_autosave as _attach_autosave,
 )
 
@@ -225,13 +226,14 @@ async def _load_datastore_ui(page, status, user_id):
             crs=ccrs.epsg(26910),
             initial_map_extent=(-122.65, 37.55, -121.15, 38.75),
         )
+        ui._before_attach = lambda: _restore_ui_before_render(ui, uimgr._saved_state)
         ui.populate_page(page)
         _dms_logger.info(
             "Deferred load: worker thread round trip %.2fs, UI models %.2fs",
             built - queued,
             time.perf_counter() - built,
         )
-        _restore_ui(ui, uimgr._saved_state)
+        _restore_ui_after_render(ui, uimgr._saved_state)
         _attach_autosave(
             uimgr, ui, lambda state: _session_mgr.save_state(user_id, state)
         )
