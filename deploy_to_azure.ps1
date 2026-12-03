@@ -95,8 +95,11 @@ param(
     [string]$StorageAccountName = "dwrbdodashstore",
     [string]$FileShareName = "data",
     [string]$RemoteAppDir = "dms_datastore_ui",
+    # NB: azcopy applies these to every leaf file name too, so a broad "cache*" would
+    # also skip dms_datastore_ui/cache_snapshot.py (it did, silently, until 2026-12-03).
+    # Name the cache directories instead.
     [string[]]$ExcludePatterns = @(
-        ".git", "__pycache__", ".pytest*", ".session*", "cache*",
+        ".git", "__pycache__", ".pytest*", ".session*", "cache_continuous*", "cache_snapshots",
         "continuous*", "*.egg-info", "logs", "caching.log", "junit.xml"
     ),
     [switch]$CopyFiles = $true,
