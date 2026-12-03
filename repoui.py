@@ -56,6 +56,8 @@ from dvue.session_persistence import (
     SessionManager,
     snapshot as _snapshot,
     restore as _restore,
+    restore_ui as _restore_ui,
+    attach_autosave as _attach_autosave,
 )
 
 install_session_handler()
@@ -167,6 +169,7 @@ def _build_manager(user_id):
     loaded = time.perf_counter()
     uimgr = DatastoreUIMgr(_REPO_DIR, wyt_file=get_default_wyt_file())
     uimgr.show_reset_session_button = True  # reset button lives in the DataUI action row
+    uimgr._saved_state = saved or {}
     if saved:
         _restore(uimgr, saved)
     _dms_logger.info(
@@ -228,13 +231,10 @@ async def _load_datastore_ui(page, status, user_id):
             built - queued,
             time.perf_counter() - built,
         )
-
-        def _save(event=None):
-            _session_mgr.save_state(user_id, _snapshot(uimgr, ui))
-
-        uimgr.param.watch(_save, "time_range")
-        if hasattr(ui, "display_table"):
-            ui.display_table.param.watch(_save, "selection")
+        _restore_ui(ui, uimgr._saved_state)
+        _attach_autosave(
+            uimgr, ui, lambda state: _session_mgr.save_state(user_id, state)
+        )
     except Exception:
         import traceback
 

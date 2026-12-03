@@ -208,8 +208,19 @@ in [repoui.py](repoui.py) for why `pn.serve()` is required).
   the content for every request (a page built for another Document cannot be
   re-served under Panel 1.11), so it does not call `_session_mgr.set_entry`;
   an entry would never be read back and would leak a whole dashboard per
-  cookie-less request. Cross-reload continuity (time range, selection) comes
-  from the diskcache layer, `_session_mgr.load_state/save_state`. dvue's
+  cookie-less request. Cross-reload continuity comes from the diskcache layer,
+  `_session_mgr.load_state/save_state`, keyed by the `dvue_user_id` cookie.
+  It stores plain data only (`dvue.session_persistence.snapshot`): time range,
+  transform/display params (`TimeSeriesDataUIManager._URL_PARAM_MAP` plus
+  `DatastoreUIMgr._PERSIST_PARAMS`), DataUI view params
+  (`DataUI._PERSIST_PARAMS`), selected row names, map filter, sidebar tab and the
+  last few plots/tables opened from the action bar. On reload the manager params
+  are restored before the DataUI is built (`restore`) and the table, map and
+  plots after it (`restore_ui`, which waits a moment for the first client render
+  and then re-opens the plots in order); `attach_autosave` saves every change.
+  Reset Session clears the cookie, so it starts from scratch. New persistent
+  manager params must be plain values (bool/number/str/list) and listed in
+  `_PERSIST_PARAMS`. dvue's
   `SessionManager` registry itself is bounded (`max_entries`, `registry_ttl`,
   eviction on session destroy) for apps that do reuse it.
 

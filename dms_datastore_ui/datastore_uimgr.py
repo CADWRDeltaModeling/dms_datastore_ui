@@ -505,6 +505,15 @@ class DatastoreUIMgr(TimeSeriesDataUIManager):
     show_math_ref_editor = param.Boolean(default=True)
     show_clear_cache = param.Boolean(default=False)
     show_permalink = param.Boolean(default=False)
+    # Saved per browser (cookie) and restored on reload; see dvue.session_persistence.
+    _PERSIST_PARAMS = (
+        "repo_level",
+        "parameter_type",
+        "year_range",
+        "unit_conversion",
+        "wyt_band_alpha",
+        "default_window_years",
+    )
     repo_level = param.ListSelector(
         objects=["screened"],
         default=["screened"],
