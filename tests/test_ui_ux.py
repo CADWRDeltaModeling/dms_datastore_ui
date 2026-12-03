@@ -164,11 +164,19 @@ def test_dead_home_page_is_removed():
     assert not (repo_root / "home.py").exists()
 
 
-def test_root_ui_builds_final_models_before_serving(monkeypatch):
+import asyncio
+from uuid import uuid4
+
+import pytest
+
+from dvue import session_persistence as sp
+
+
+@pytest.fixture
+def fake_app(monkeypatch):
+    """Patch repoui so ``make_newui_app`` builds cheap fakes and counts builds."""
     import panel as pn
     import repoui
-
-    constructions = []
 
     class FakeParam:
         @staticmethod
@@ -188,38 +196,31 @@ def test_root_ui_builds_final_models_before_serving(monkeypatch):
             self.served = True
 
     class FakeUI:
+        pages = []
+
         def __init__(self, manager, **kwargs):
             self.manager = manager
             self.page = FakePage()
+            FakeUI.pages.append(self.page)
 
         def create_view(self, **kwargs):
             return self.page
 
-    class FakeSessionManager:
-        current_user_id = "test-user"
+    class CookielessSessionManager(sp.SessionManager):
+        """Every request is a brand-new visitor, as for platform pings."""
 
-        @staticmethod
-        def make_reg_key(user_id, mode):
-            return f"{user_id}:{mode}"
+        @property
+        def current_user_id(self):
+            return uuid4().hex
 
-        @staticmethod
-        def load_state(user_id):
-            return {}
-
-        @staticmethod
-        def set_entry(key, entry):
-            pass
-
-        @staticmethod
-        def save_state(user_id, state):
-            pass
-
-    monkeypatch.setattr(repoui, "_session_mgr", FakeSessionManager())
+    state = SimpleNamespace(constructions=[], pages=FakeUI.pages)
+    FakeUI.pages.clear()
 
     def make_manager(*args, **kwargs):
-        constructions.append((args, kwargs))
+        state.constructions.append((args, kwargs))
         return FakeManager()
 
+    monkeypatch.setattr(repoui, "_session_mgr", CookielessSessionManager(persist=False))
     monkeypatch.setattr(repoui, "DatastoreUIMgr", make_manager)
     monkeypatch.setattr(repoui, "DataUI", FakeUI)
     monkeypatch.setattr(
@@ -229,7 +230,85 @@ def test_root_ui_builds_final_models_before_serving(monkeypatch):
             AssertionError("root app must not swap models onload")
         ),
     )
+    state.repoui = repoui
+    return state
 
-    repoui.make_newui_app()
 
-    assert len(constructions) == 1
+def test_root_ui_builds_final_models_before_serving(fake_app):
+    fake_app.repoui.make_newui_app()
+
+    assert len(fake_app.constructions) == 1
+    assert fake_app.pages[0].served
+
+
+def test_cookieless_requests_do_not_grow_the_session_registry(fake_app):
+    """Each ping is a new uuid user; nothing may be retained per request."""
+    for _ in range(100):
+        fake_app.repoui.make_newui_app()
+
+    assert fake_app.repoui._session_mgr.registry_size == 0
+    assert fake_app.repoui._session_mgr._registry == {}
+
+
+class _PanelDocHandlerStandIn:
+    """Panel's DocHandler: serving the document runs the app factory."""
+
+    def __init__(self, user_agent, factory):
+        self.request = SimpleNamespace(
+            headers={"User-Agent": user_agent}, cookies={}, path="/"
+        )
+        self._factory = factory
+
+    def get_cookie(self, name):
+        return None
+
+    def set_cookie(self, name, value, **kwargs):
+        pass
+
+    def set_status(self, status):
+        self.status = status
+
+    def set_header(self, *args):
+        pass
+
+    def finish(self, body=None):
+        self.body = body
+
+    async def get(self, *args, **kwargs):
+        self._factory()
+
+
+def _request(fake_app, user_agent):
+    handler_cls = sp._make_session_doc_handler(
+        _PanelDocHandlerStandIn, "dvue_user_id", sp.DEFAULT_PROBE_USER_AGENTS
+    )
+    handler = handler_cls(user_agent, fake_app.repoui.make_newui_app)
+    asyncio.run(handler.get())
+    return handler
+
+
+@pytest.mark.parametrize(
+    "agent", ["AlwaysOn", "HealthCheck/1.0", "ReadyForRequest/1.0 (HealthCheck)"]
+)
+def test_platform_pings_do_not_build_the_datastore_app(fake_app, agent):
+    handler = _request(fake_app, agent)
+
+    assert handler.status == 200
+    assert fake_app.constructions == []
+
+
+def test_first_time_browser_visitor_still_builds_the_datastore_app(fake_app):
+    # A real first-time visitor has no cookie either; only the User-Agent
+    # distinguishes it from a ping.
+    _request(
+        fake_app,
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/120.0 Safari/537.36",
+    )
+
+    assert len(fake_app.constructions) == 1
+
+
+def test_repoui_serves_a_health_route():
+    source = (Path(__file__).resolve().parents[1] / "repoui.py").read_text()
+    assert 'extra_patterns=health_patterns("/health")' in source

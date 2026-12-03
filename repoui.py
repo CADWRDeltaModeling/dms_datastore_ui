@@ -39,6 +39,7 @@ from dms_datastore_ui.server_plugins import (
 )
 from dvue.session_persistence import (
     install_session_handler,
+    health_patterns,
     SessionManager,
     snapshot as _snapshot,
     restore as _restore,
@@ -97,11 +98,17 @@ _REPO_DIR = "continuous"
 
 def make_newui_app():
     user_id  = _session_mgr.current_user_id
-    reg_key  = _session_mgr.make_reg_key(user_id, "newui")
 
     # Build the final page before it enters a Bokeh Document. Replacing the
     # loading placeholders after servable() creates stale client models under
     # Panel 1.11, whose Bokeh patches can reference already-removed model IDs.
+    #
+    # Nothing is stored in ``_session_mgr``'s in-memory registry: the page is
+    # rebuilt for every request (a page built for another Document cannot be
+    # re-served under Panel 1.11), so a registry entry would never be read back
+    # and, since every cookie-less ping is a new "user", would only leak the
+    # whole dashboard.  Cross-reload continuity comes from the diskcache layer
+    # (``load_state`` / ``save_state``) below.
     saved = _session_mgr.load_state(user_id)
     from dms_datastore_ui.d1641_standards import get_default_wyt_file
     uimgr = DatastoreUIMgr(_REPO_DIR, wyt_file=get_default_wyt_file())
@@ -119,17 +126,6 @@ def make_newui_app():
         Path(__file__).parent
         / "dms_datastore_ui"
         / "california-department-of-water-resources-logo.png"
-    )
-
-    _session_mgr.set_entry(
-        reg_key,
-        {
-            "template": template,
-            "mode": "dataui",
-            "mgr": uimgr,
-            "ui": ui,
-            "main_panel": None,
-        },
     )
 
     def _save(event=None):
@@ -195,6 +191,9 @@ def _serve(repo_dir: str, port: int, address: str, config: Optional[str]) -> Non
         port=port,
         address=address,
         static_dirs=static_dirs,
+        # /health is a plain Tornado route (no Panel/Bokeh session). Point
+        # Azure's Health check path at it so pings never build the app.
+        extra_patterns=health_patterns("/health"),
         allow_websocket_origin=["*"],
         keep_alive=30000,
         # Bounded (not Bokeh's 15s default, but not unbounded either): every

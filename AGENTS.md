@@ -132,18 +132,36 @@ in [repoui.py](repoui.py) for why `pn.serve()` is required).
   on reconnect once the default 5-minute token has elapsed).
 - `unused_session_lifetime_milliseconds` is bounded (30 min), not unbounded.
   Cookie-less GETs to `/` (Azure Always-On ping every 5 min, plus the
-  `WEBSITE_HEALTHCHECK_MAXPINGFAILURES` health check) each build a brand-new
-  heavy `DatastoreUIMgr` session in `make_newui_app()` since there's no
-  cookie to reuse an existing one. A huge value here let those orphaned
-  sessions accumulate forever, leaking memory until the container was
-  restarted (health-check failure / OOM) — killing every real user's
-  connection at once. Diagnosed via `az monitor metrics list --metric
-  MemoryWorkingSet` (sawtooth pattern) cross-referenced with `az webapp log
-  tail` (`State: Stopping, Action: StoppingSite` events line up with the
-  memory drops). Do not raise this back to a multi-day value — real users
-  get cross-reload continuity from dvue's own `SessionManager`/`_registry`
-  (a plain in-memory dict keyed by `user_id`), not from Bokeh's raw Document
-  lifetime, so a short Bokeh-side lifetime is safe.
+  `WEBSITE_HEALTHCHECK_MAXPINGFAILURES` health check) each look like a new
+  user, since there's no cookie to reuse an existing session. A huge value
+  here let those orphaned sessions accumulate forever, leaking memory until
+  the container was restarted (health-check failure / OOM) — killing every
+  real user's connection at once. Diagnosed via `az monitor metrics list
+  --metric MemoryWorkingSet` (sawtooth pattern) cross-referenced with `az
+  webapp log tail` (`State: Stopping, Action: StoppingSite` events line up
+  with the memory drops). Do not raise this back to a multi-day value.
+- **Platform pings never build the app.** Two layers keep Azure's own requests
+  from creating a heavy `DatastoreUIMgr` session:
+  1. `/health` is a plain Tornado route (`dvue.session_persistence.health_patterns`,
+     passed to `pn.serve(extra_patterns=...)`). Point Azure's Health check at it:
+     `az webapp config set -g dwrbdo_dash_rg -n dwrbdodatastore --generic-configurations '{"healthCheckPath": "/health"}'`
+     (a health-check change restarts the app).
+  2. The cookie-aware document handler answers requests whose `User-Agent`
+     contains `alwayson`, `healthcheck` or `readyforrequest` (Always On pings
+     `/`) with a tiny `200 ok` and no Bokeh session. Detection is by
+     User-Agent, **not** "no cookie", because real first-time visitors have no
+     cookie either. Azure does not document these strings; cookie-less requests
+     that are *not* recognised are logged (`cookie-less request to ... from
+     User-Agent ...`) so new ones can be added via
+     `install_session_handler(probe_user_agents=...)`.
+- **No in-memory session registry for this app.** `make_newui_app()` rebuilds
+  the page for every request (a page built for another Document cannot be
+  re-served under Panel 1.11), so it does not call `_session_mgr.set_entry`;
+  an entry would never be read back and would leak a whole dashboard per
+  cookie-less request. Cross-reload continuity (time range, selection) comes
+  from the diskcache layer, `_session_mgr.load_state/save_state`. dvue's
+  `SessionManager` registry itself is bounded (`max_entries`, `registry_ttl`,
+  eviction on session destroy) for apps that do reuse it.
 
 ## Testing
 
