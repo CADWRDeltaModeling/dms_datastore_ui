@@ -306,9 +306,20 @@ def _start_data_version_refresher(repo_dir, interval=None):
 # Warm-up state, reported by the ``/ready`` route.  ``failed`` holds an error text.
 _WARM = {"done": False, "failed": None}
 
+# Azure's startup probe (WEBSITE_WARMUP_PATH=/ready) keeps the old container serving
+# until this one answers 200, so users never see the cache-restore screen on a
+# platform-initiated move.  It must not block forever (that would turn a broken
+# warm-up into a restart loop), so /ready reports ready after this many seconds
+# regardless.  Keep it below WEBSITES_CONTAINER_START_TIME_LIMIT.
+_READY_CAP_SECONDS = 780.0
+_BOOT = time.monotonic()
+
 
 def _ready_status():
     """``(ready, detail)`` for ``/ready``: restored, and caches primed."""
+    elapsed = time.monotonic() - _BOOT
+    if elapsed >= _READY_CAP_SECONDS:
+        return True, f"ready (not fully warm after {int(elapsed)} s; going live anyway)"
     if _cache_restoring():
         return False, "restoring cache snapshot"
     if _WARM["failed"]:

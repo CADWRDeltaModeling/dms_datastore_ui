@@ -125,6 +125,18 @@ def test_failed_warm_up_is_reported_not_ready(repoui_module, monkeypatch):
     assert not ready and detail == "FAILED: repository unavailable"
 
 
+def test_ready_never_blocks_the_platform_forever(repoui_module, monkeypatch):
+    # A stuck restore or failed warm-up must not become a restart loop under
+    # Azure's startup probe: after the cap the app goes live anyway.
+    monkeypatch.setattr(repoui_module, "_cache_restoring", lambda: True)
+    monkeypatch.setattr(repoui_module, "_BOOT", time.monotonic() - repoui_module._READY_CAP_SECONDS - 1)
+
+    ready, detail = repoui_module._ready_status()
+
+    assert ready and "going live anyway" in detail
+    assert repoui_module._READY_CAP_SECONDS < 900  # below WEBSITES_CONTAINER_START_TIME_LIMIT
+
+
 def _wait_for(predicate, seconds=5):
     deadline = time.time() + seconds
     while time.time() < deadline and not predicate():

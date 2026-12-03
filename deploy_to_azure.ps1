@@ -107,6 +107,8 @@ param(
     [int]$SasExpiryMinutes = 30,
     [string]$HealthCheckPath = "/health",
     [string]$ReadyPath = "/ready",
+    # Azure startup probe path (WEBSITE_WARMUP_PATH); empty skips configuring it.
+    [string]$WarmupPath = "/ready",
     [int]$WarmUpTimeoutMinutes = 15,
     [switch]$SkipWarmUp,
     [switch]$WhatIf
@@ -254,6 +256,13 @@ function Restart-WebApp {
     else {
         Write-Host "==> Stopping webapp '$WebAppName'..." -ForegroundColor Cyan
         az webapp stop --name $WebAppName --resource-group $ResourceGroup | Out-Null
+        # Azure's startup probe waits for this path to answer 200 before switching traffic to a new
+        # container (and before killing the old one on a platform move), so users never land on the
+        # cache-restore screen. Set while stopped: no extra restart.
+        if ($WarmupPath) {
+            Write-Host "==> Ensuring startup probe settings (warm-up path $WarmupPath)." -ForegroundColor Cyan
+            az webapp config appsettings set --name $WebAppName --resource-group $ResourceGroup --settings "WEBSITE_WARMUP_PATH=$WarmupPath" "WEBSITE_WARMUP_STATUSES=200" "WEBSITES_CONTAINER_START_TIME_LIMIT=900" | Out-Null
+        }
         Write-Host "==> Starting webapp '$WebAppName'..." -ForegroundColor Cyan
         az webapp start --name $WebAppName --resource-group $ResourceGroup | Out-Null
     }

@@ -197,6 +197,18 @@ in [repoui.py](repoui.py) for why `pn.serve()` is required).
   until the restore is done and a background warm-up has built one
   `DatastoreUIMgr` (priming the inventory snapshot, D-1641 templates, WYT fetch
   and series cache). Deploy scripts poll `/ready` (`deploy_to_azure.ps1 -WarmUp`).
+- **Azure startup probe = `/ready`.** The platform moves the app to another host
+  every 45-105 minutes (no activity-log entry; seen 2026-12-03 at 18:46, 20:01,
+  21:46, 22:31 UTC): it starts a new container, then terminates the old one a few
+  seconds after "Site started". By default "started" means the web server answers
+  `/`, i.e. ~30-60 s in, *before* the 2 minute cache restore ends, so visitors saw
+  the restore message and lost their sessions. App settings
+  `WEBSITE_WARMUP_PATH=/ready`, `WEBSITE_WARMUP_STATUSES=200` and
+  `WEBSITES_CONTAINER_START_TIME_LIMIT=900` make the platform wait for `/ready`
+  (200) before switching traffic, so the old container keeps serving meanwhile.
+  `deploy_to_azure.ps1` sets them (while stopped, so no extra restart). `/ready`
+  goes 200 after `_READY_CAP_SECONDS` (780 s) even if not warm: a broken warm-up
+  must never become a restart loop; keep the cap below the start time limit.
 - **One restart per deploy.** Every config write and every stop/start restarts the
   app and takes ~2 minutes. On 2026-12-03 a deploy followed five minutes later by a
   health-check config change produced overlapping containers, one of which
