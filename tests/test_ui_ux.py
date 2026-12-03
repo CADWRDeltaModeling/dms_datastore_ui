@@ -354,7 +354,7 @@ def test_first_time_browser_visitor_still_builds_the_datastore_app(fake_app):
 
 def test_repoui_serves_a_health_route():
     source = (Path(__file__).resolve().parents[1] / "repoui.py").read_text()
-    assert 'extra_patterns=health_patterns("/health")' in source
+    assert 'extra_patterns=health_patterns("/health", "/ready", _ready_status)' in source
 
 
 def test_data_version_refresher_keeps_the_scan_memo_warm(monkeypatch):

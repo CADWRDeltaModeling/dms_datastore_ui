@@ -137,6 +137,34 @@ def snapshot_root(repo_dir, snapshot_dir=None):
 
 
 # ---------------------------------------------------------------------------
+# Restore marker
+# ---------------------------------------------------------------------------
+#
+# Restoring a snapshot copies several GB from the share (~2 minutes on Azure), and
+# the local cache must not be opened until it finishes.  ``run_server.sh`` runs the
+# restore in the background and raises this marker so the web server can start at
+# once; sessions wait for the marker to clear (see ``restore_in_progress``).
+
+RESTORE_FLAG_NAME = ".restoring"
+# A marker older than this belongs to a crashed restore and is ignored.
+RESTORE_FLAG_MAX_AGE_SECONDS = 30 * 60
+
+
+def restore_flag_path(cache_root=None):
+    root = os.path.abspath(cache_root or os.environ.get(ENV_CACHE_ROOT) or os.getcwd())
+    return os.path.join(root, RESTORE_FLAG_NAME)
+
+
+def restore_in_progress(cache_root=None):
+    """True while a cache restore is running (marker present and not stale)."""
+    try:
+        age = time.time() - os.path.getmtime(restore_flag_path(cache_root))
+    except OSError:
+        return False
+    return age < RESTORE_FLAG_MAX_AGE_SECONDS
+
+
+# ---------------------------------------------------------------------------
 # Manifests and readiness
 # ---------------------------------------------------------------------------
 

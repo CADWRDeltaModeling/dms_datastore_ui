@@ -180,6 +180,30 @@ in [repoui.py](repoui.py) for why `pn.serve()` is required).
   by building a session; now `repoui._start_data_version_refresher` re-scans in
   a daemon thread (at startup and every ~4 min) so the first real visitor after
   a quiet spell does not pay for it.
+- **Startup: the cache restore runs in the background.** A cache snapshot is
+  ~10.7 GB on the share; restoring it takes ~105 s, which used to be most of the
+  ~135 s before the container answered anything (every restart looked like an
+  outage, and an overlapping restart could crash on the shared SQLite files).
+  `run_server.sh` now raises a marker (`$DMS_DATASTORE_UI_CACHE_ROOT/.restoring`)
+  *before* starting anything, restores in a background subshell, and starts
+  `repoui.py` straight away. The server answers `/health` within seconds;
+  sessions show "Restoring cached data after a restart…" and wait for the marker
+  to clear (`cache_snapshot.restore_in_progress`; a marker older than 30 min is
+  treated as stale; a session gives up waiting after 20 min). The cache must not
+  be opened while the restore runs, so never open it before that wait.
+- **Liveness vs readiness.** `/health` is always 200 once the server is up (Azure's
+  Health check path: a cold app must not be restarted for being cold). `/ready` is
+  503 with a reason (`restoring cache snapshot`, `warming caches`, `FAILED: …`)
+  until the restore is done and a background warm-up has built one
+  `DatastoreUIMgr` (priming the inventory snapshot, D-1641 templates, WYT fetch
+  and series cache). Deploy scripts poll `/ready` (`deploy_to_azure.ps1 -WarmUp`).
+- **One restart per deploy.** Every config write and every stop/start restarts the
+  app and takes ~2 minutes. On 2026-12-03 a deploy followed five minutes later by a
+  health-check config change produced overlapping containers, one of which
+  crashed on `sqlite3.OperationalError: unable to open database file`
+  (the session cache, now fail-soft in dvue) and the platform killed another
+  mid-session. Combine file copy, config changes and the restart into a single
+  restart (the deploy script does this).
 - **No in-memory session registry for this app.** `make_newui_app()` rebuilds
   the content for every request (a page built for another Document cannot be
   re-served under Panel 1.11), so it does not call `_session_mgr.set_entry`;

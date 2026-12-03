@@ -17,9 +17,20 @@ export PYTHONUNBUFFERED=1
 repo_dir="${DMS_DATASTORE_UI_REPO_DIR:-continuous}"
 repo_dir="$(cd "$repo_dir" && pwd)"
 # Reuse or restore a cache snapshot for the current data before the UI opens the cache.
-python repocache.py "$repo_dir" --restore-only || echo "Cache restore failed; the cache will be warmed instead"
-# No-op when the cache is ready; otherwise warm it in the background and publish a snapshot.
-python repocache.py "$repo_dir" 2>&1 | tee 'caching.log' &
+# The restore copies several GB from the share (~2 minutes on Azure), so it runs in the
+# background and the web server starts at once: /health answers immediately and visitors
+# see a loading page. The marker below tells repoui.py not to open the cache until the
+# restore finishes (sessions wait with a status message; /ready stays 503). Create the
+# marker *before* starting either process so repoui can never miss it.
+mkdir -p "$DMS_DATASTORE_UI_CACHE_ROOT"
+restore_flag="$DMS_DATASTORE_UI_CACHE_ROOT/.restoring"
+touch "$restore_flag"
+(
+  python repocache.py "$repo_dir" --restore-only || echo "Cache restore failed; the cache will be warmed instead"
+  rm -f "$restore_flag"
+  # No-op when the cache is ready; otherwise warm it in the background and publish a snapshot.
+  python repocache.py "$repo_dir" 2>&1 | tee 'caching.log'
+) &
 # Use `python repoui.py` instead of `panel serve repoui.py`.
 # The per_app_patterns cookie handler patch must run before BokehServer starts,
 # which requires pn.serve() (module-level code runs once).  `panel serve` would

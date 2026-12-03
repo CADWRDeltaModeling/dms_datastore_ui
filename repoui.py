@@ -177,10 +177,34 @@ def _build_manager(user_id):
     return uimgr
 
 
+def _cache_restoring():
+    """True while ``run_server.sh`` is restoring the cache snapshot."""
+    from dms_datastore_ui import cache_snapshot
+
+    return cache_snapshot.restore_in_progress()
+
+
+async def _wait_for_cache_restore(status, timeout=1200.0, poll=2.0):
+    """Hold a session (with progress text) until the cache restore finishes.
+
+    The restore copies a multi-GB snapshot and the cache must not be opened
+    while it runs, so the web server starts first and sessions wait here.  A
+    stuck marker gives up after *timeout* and the session proceeds normally.
+    """
+    started = time.monotonic()
+    while _cache_restoring() and time.monotonic() - started < timeout:
+        status.object = (
+            "**Restoring cached data after a restart "
+            f"({int(time.monotonic() - started)} s; usually about 2 minutes)...**"
+        )
+        await asyncio.sleep(poll)
+
+
 async def _load_datastore_ui(page, status, user_id):
     """Fill the already-served shell *page* with the real application."""
     try:
         await asyncio.sleep(0)  # let the shell reach the browser first
+        await _wait_for_cache_restore(status)
         status.object = (
             "**Preparing repository inventory, catalog references, and "
             "water-year types...**"
@@ -277,6 +301,50 @@ def _start_data_version_refresher(repo_dir, interval=None):
     return stop
 
 
+# Warm-up state, reported by the ``/ready`` route.  ``failed`` holds an error text.
+_WARM = {"done": False, "failed": None}
+
+
+def _ready_status():
+    """``(ready, detail)`` for ``/ready``: restored, and caches primed."""
+    if _cache_restoring():
+        return False, "restoring cache snapshot"
+    if _WARM["failed"]:
+        return False, f"FAILED: {_WARM['failed']}"
+    if not _WARM["done"]:
+        return False, "warming caches"
+    return True, "ready"
+
+
+def _start_warm_up(poll=2.0, timeout=1200.0):
+    """Prime the process once the cache restore is done, so the first visitor is fast.
+
+    Builds one ``DatastoreUIMgr`` in a background thread and throws it away; its
+    inventory snapshot, D-1641 reference templates, water-year type fetch and
+    opened series cache stay warm for every later session.  Returns the
+    ``threading.Event`` that stops the thread (used by tests).
+    """
+    import threading
+
+    stop = threading.Event()
+
+    def _run():
+        deadline = time.monotonic() + timeout
+        while _cache_restoring() and time.monotonic() < deadline and not stop.is_set():
+            stop.wait(poll)
+        started = time.perf_counter()
+        try:
+            _build_manager("")
+            _dms_logger.info("Warm-up built DatastoreUIMgr in %.1fs", time.perf_counter() - started)
+            _WARM["done"] = True
+        except Exception as exc:
+            _dms_logger.exception("Warm-up failed")
+            _WARM["failed"] = str(exc) or type(exc).__name__
+
+    threading.Thread(target=_run, name="warm-up", daemon=True).start()
+    return stop
+
+
 # ── [6] Entry point ───────────────────────────────────────────────────────────
 #
 # Run:  python repoui.py [REPO_DIR] [--port PORT] [--address ADDRESS]
@@ -325,15 +393,17 @@ def _serve(repo_dir: str, port: int, address: str, config: Optional[str]) -> Non
     static_dirs = merge_static_dirs(static_cfg, plugin_regs, _dms_logger)
     startup_summary(apps, static_dirs, _dms_logger)
     _start_data_version_refresher(_REPO_DIR)
+    _start_warm_up()
 
     pn.serve(
         apps,
         port=port,
         address=address,
         static_dirs=static_dirs,
-        # /health is a plain Tornado route (no Panel/Bokeh session). Point
-        # Azure's Health check path at it so pings never build the app.
-        extra_patterns=health_patterns("/health"),
+        # /health is liveness (always 200 once the server is up) -- point Azure's
+        # Health check at it. /ready is 503 until the cache is restored and the
+        # process is warm; deploy scripts poll it.
+        extra_patterns=health_patterns("/health", "/ready", _ready_status),
         allow_websocket_origin=["*"],
         keep_alive=30000,
         # Bounded (not Bokeh's 15s default, but not unbounded either): every
