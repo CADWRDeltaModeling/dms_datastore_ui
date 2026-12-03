@@ -154,8 +154,34 @@ in [repoui.py](repoui.py) for why `pn.serve()` is required).
      that are *not* recognised are logged (`cookie-less request to ... from
      User-Agent ...`) so new ones can be added via
      `install_session_handler(probe_user_agents=...)`.
+- **Shell first, content after the client connects.** `make_newui_app()` only
+  builds a lightweight `pmui.Page` (spinner + status text). The real app is
+  created in a `pn.state.onload` coroutine: `DatastoreUIMgr` (inventory, catalog,
+  D-1641 refs, CDEC water-year type fetch, saved-state load) runs in a worker
+  thread via `asyncio.to_thread`, then `DataUI(...)` and
+  `DataUI.populate_page(page)` create the Bokeh/Panel models on the document's
+  thread, fresh inside the served shell. Never build a second `pmui.Page` with
+  `create_view()` and move its parts into the shell. Measured (Panel 1.11.1,
+  Bokeh 3.10): the previous in-request build made `GET /` take ~17 s (blank page)
+  while `/health` stayed fast, so the work did not block the event loop; the
+  shell now returns in ~0 s with progress messages. The `DataUI` model creation
+  (~1.5 s) does run on the loop.
+- **The 11-25 "stale model" bug was not caused by deferred loading.** Re-parenting
+  a built page into an outer shell (the old code, still used by cdec_maps and
+  usgs_maps) loads with no console errors on Panel 1.11.1. The symptoms that
+  day came from reusing models across Documents via the registry, the HoloViews
+  DynamicMap map path, and a Bokeh `ColorSpec` failure fixed in dvue
+  (`398e597`). `dvue/tests/test_deferred_load_browser.py` (Playwright, skipped
+  when unavailable; set `DVUE_TEST_CHROMIUM` for a custom browser) loads the
+  shell-first pattern and fails on any browser console/page error.
+- **Data-version scan is warmed in the background.** `compute_data_version`
+  fingerprints every repository file (~17 s for ~19k files on a cold
+  filesystem) with a 300 s in-process memo. Always-On pings used to keep it warm
+  by building a session; now `repoui._start_data_version_refresher` re-scans in
+  a daemon thread (at startup and every ~4 min) so the first real visitor after
+  a quiet spell does not pay for it.
 - **No in-memory session registry for this app.** `make_newui_app()` rebuilds
-  the page for every request (a page built for another Document cannot be
+  the content for every request (a page built for another Document cannot be
   re-served under Panel 1.11), so it does not call `_session_mgr.set_entry`;
   an entry would never be read back and would leak a whole dashboard per
   cookie-less request. Cross-reload continuity (time range, selection) comes

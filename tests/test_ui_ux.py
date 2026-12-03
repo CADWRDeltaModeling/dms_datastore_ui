@@ -165,6 +165,7 @@ def test_dead_home_page_is_removed():
 
 
 import asyncio
+import threading
 from uuid import uuid4
 
 import pytest
@@ -174,7 +175,7 @@ from dvue import session_persistence as sp
 
 @pytest.fixture
 def fake_app(monkeypatch):
-    """Patch repoui so ``make_newui_app`` builds cheap fakes and counts builds."""
+    """Patch repoui so the app factory builds cheap fakes and records what ran."""
     import panel as pn
     import repoui
 
@@ -187,24 +188,21 @@ def fake_app(monkeypatch):
         param = FakeParam()
         show_reset_session_button = False
 
-    class FakePage:
-        def __init__(self):
-            self.logo = None
-            self.served = False
-
-        def servable(self, **kwargs):
-            self.served = True
-
     class FakeUI:
-        pages = []
+        instances = []
 
         def __init__(self, manager, **kwargs):
             self.manager = manager
-            self.page = FakePage()
-            FakeUI.pages.append(self.page)
+            self.thread = threading.get_ident()
+            self.populated = []
+            self.created_views = 0
+            FakeUI.instances.append(self)
 
-        def create_view(self, **kwargs):
-            return self.page
+        def populate_page(self, page):
+            self.populated.append(page)
+
+        def create_view(self, **kwargs):  # would re-parent models between Pages
+            self.created_views += 1
 
     class CookielessSessionManager(sp.SessionManager):
         """Every request is a brand-new visitor, as for platform pings."""
@@ -213,42 +211,83 @@ def fake_app(monkeypatch):
         def current_user_id(self):
             return uuid4().hex
 
-    state = SimpleNamespace(constructions=[], pages=FakeUI.pages)
-    FakeUI.pages.clear()
+    state = SimpleNamespace(
+        constructions=[],
+        construct_threads=[],
+        onload=[],
+        instances=FakeUI.instances,
+        repoui=repoui,
+    )
+    FakeUI.instances.clear()
 
     def make_manager(*args, **kwargs):
         state.constructions.append((args, kwargs))
+        state.construct_threads.append(threading.get_ident())
         return FakeManager()
 
     monkeypatch.setattr(repoui, "_session_mgr", CookielessSessionManager(persist=False))
     monkeypatch.setattr(repoui, "DatastoreUIMgr", make_manager)
     monkeypatch.setattr(repoui, "DataUI", FakeUI)
-    monkeypatch.setattr(
-        pn.state,
-        "onload",
-        lambda callback: (_ for _ in ()).throw(
-            AssertionError("root app must not swap models onload")
-        ),
-    )
-    state.repoui = repoui
+    monkeypatch.setattr(pn.state, "onload", state.onload.append)
+
+    def run_onload():
+        """Run the deferred build the way the client's onload would."""
+        for callback in list(state.onload):
+            asyncio.run(callback())
+        state.onload.clear()
+
+    state.run_onload = run_onload
     return state
 
 
-def test_root_ui_builds_final_models_before_serving(fake_app):
+def test_shell_is_served_before_anything_is_built(fake_app):
     fake_app.repoui.make_newui_app()
 
+    # Only the lightweight shell exists until the client connects.
+    assert fake_app.constructions == []
+    assert fake_app.instances == []
+    assert len(fake_app.onload) == 1
+
+
+def test_content_is_built_fresh_inside_the_served_shell(fake_app):
+    fake_app.repoui.make_newui_app()
+    fake_app.run_onload()
+
     assert len(fake_app.constructions) == 1
-    assert fake_app.pages[0].served
+    (ui,) = fake_app.instances
+    assert len(ui.populated) == 1
+    assert ui.created_views == 0  # no second Page whose parts get re-parented
+    assert isinstance(ui.populated[0], fake_app.repoui.pmui.Page)
+
+
+def test_data_work_runs_off_the_event_loop_but_models_stay_on_it(fake_app):
+    fake_app.repoui.make_newui_app()
+    loop_thread = threading.get_ident()  # asyncio.run uses this thread's loop
+    fake_app.run_onload()
+
+    assert fake_app.construct_threads[0] != loop_thread  # worker thread
+    assert fake_app.instances[0].thread == loop_thread  # models on the document thread
+
+
+def test_load_failure_is_reported_in_the_shell(fake_app, monkeypatch):
+    def boom(*args, **kwargs):
+        raise RuntimeError("repository unavailable")
+
+    monkeypatch.setattr(fake_app.repoui, "DatastoreUIMgr", boom)
+    fake_app.repoui.make_newui_app()
+    fake_app.run_onload()  # must not raise
+
+    assert fake_app.instances == []
 
 
 def test_cookieless_requests_do_not_grow_the_session_registry(fake_app):
     """Each ping is a new uuid user; nothing may be retained per request."""
     for _ in range(100):
         fake_app.repoui.make_newui_app()
+    fake_app.run_onload()
 
     assert fake_app.repoui._session_mgr.registry_size == 0
     assert fake_app.repoui._session_mgr._registry == {}
-
 
 class _PanelDocHandlerStandIn:
     """Panel's DocHandler: serving the document runs the app factory."""
@@ -292,8 +331,10 @@ def _request(fake_app, user_agent):
 )
 def test_platform_pings_do_not_build_the_datastore_app(fake_app, agent):
     handler = _request(fake_app, agent)
+    fake_app.run_onload()
 
     assert handler.status == 200
+    assert fake_app.onload == []  # no shell was even created
     assert fake_app.constructions == []
 
 
@@ -305,6 +346,8 @@ def test_first_time_browser_visitor_still_builds_the_datastore_app(fake_app):
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
         "(KHTML, like Gecko) Chrome/120.0 Safari/537.36",
     )
+    assert fake_app.constructions == []  # the shell is served first
+    fake_app.run_onload()
 
     assert len(fake_app.constructions) == 1
 
@@ -312,3 +355,60 @@ def test_first_time_browser_visitor_still_builds_the_datastore_app(fake_app):
 def test_repoui_serves_a_health_route():
     source = (Path(__file__).resolve().parents[1] / "repoui.py").read_text()
     assert 'extra_patterns=health_patterns("/health")' in source
+
+
+def test_data_version_refresher_keeps_the_scan_memo_warm(monkeypatch):
+    """Pings no longer build a session, so a background thread must re-warm
+    the repository fingerprint memo instead of the first real visitor."""
+    import time
+
+    import repoui
+    from dms_datastore_ui import cache_snapshot
+
+    calls = []
+    monkeypatch.setattr(
+        cache_snapshot,
+        "compute_data_version",
+        lambda repo_dir, use_memo=True: calls.append((repo_dir, use_memo)) or "v",
+    )
+
+    stop = repoui._start_data_version_refresher("some/repo", interval=0.05)
+    try:
+        deadline = time.time() + 5
+        while len(calls) < 3 and time.time() < deadline:
+            time.sleep(0.02)
+    finally:
+        stop.set()
+
+    assert len(calls) >= 3
+    assert all(call == ("some/repo", False) for call in calls)  # bypass the memo
+
+
+def test_saved_time_range_is_restored_by_the_deferred_build(fake_app, monkeypatch, tmp_path):
+    """Reloading restores persisted state even though the build is deferred."""
+    import datetime as dt
+
+    import param
+
+    repoui = fake_app.repoui
+
+    class RealParamManager(param.Parameterized):
+        time_range = param.Tuple(default=(dt.datetime(2025, 1, 1), dt.datetime(2026, 1, 1)))
+        show_reset_session_button = False
+
+    class SameUserSessionManager(sp.SessionManager):
+        current_user_id = "returning-user"
+
+    session_mgr = SameUserSessionManager(persist=True, cache_dir=tmp_path)
+    session_mgr.save_state(
+        "returning-user",
+        {"time_range": ["2001-03-04T00:00:00", "2002-05-06T00:00:00"]},
+    )
+    monkeypatch.setattr(repoui, "_session_mgr", session_mgr)
+    monkeypatch.setattr(repoui, "DatastoreUIMgr", lambda *a, **k: RealParamManager())
+
+    repoui.make_newui_app()
+    fake_app.run_onload()
+
+    manager = fake_app.instances[0].manager
+    assert manager.time_range == (dt.datetime(2001, 3, 4), dt.datetime(2002, 5, 6))

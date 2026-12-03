@@ -1,5 +1,7 @@
+import asyncio
 import logging
 import sys
+import time
 from typing import Optional
 
 # Logging setup runs once at server start (not per-session as with panel serve).
@@ -16,6 +18,16 @@ if not getattr(_dms_logger, "_dms_handler_installed", False):
 _dms_logger.warning("dms_datastore_ui logging active (level=%s)", logging.getLevelName(_dms_logger.level))
 print(f"[repoui] dms_datastore_ui logging active, level={logging.getLevelName(_dms_logger.level)}", flush=True)
 
+# The session handler logs cookie-less requests whose User-Agent is not a known
+# platform ping, so unknown Azure agents can be spotted and added to
+# ``install_session_handler(probe_user_agents=...)``.
+_dvue_session_logger = logging.getLogger("dvue.session_persistence")
+if not getattr(_dvue_session_logger, "_dms_handler_installed", False):
+    _dvue_session_logger.setLevel(logging.INFO)
+    _dvue_session_logger.addHandler(_dms_handler)
+    _dvue_session_logger.propagate = False
+    _dvue_session_logger._dms_handler_installed = True
+
 # ── [1] Session persistence ─────────────────────────────────────────────────
 #
 # Run as:  python repoui.py [REPO_DIR] [--port PORT] [--address ADDRESS]
@@ -28,6 +40,7 @@ print(f"[repoui] dms_datastore_ui logging active, level={logging.getLevelName(_d
 #   Layer 2 — diskcache (server-restart fallback, persist=True)
 
 import panel as pn
+import panel_material_ui as pmui
 from pathlib import Path
 import pandas as pd
 from dms_datastore_ui.server_plugins import (
@@ -96,46 +109,172 @@ _REPO_DIR = "continuous"
 # Registry key scheme: "{user_id}:newui"
 
 
-def make_newui_app():
-    user_id  = _session_mgr.current_user_id
+_LOGO = str(
+    Path(__file__).parent
+    / "dms_datastore_ui"
+    / "california-department-of-water-resources-logo.png"
+)
 
-    # Build the final page before it enters a Bokeh Document. Replacing the
-    # loading placeholders after servable() creates stale client models under
-    # Panel 1.11, whose Bokeh patches can reference already-removed model IDs.
-    #
-    # Nothing is stored in ``_session_mgr``'s in-memory registry: the page is
-    # rebuilt for every request (a page built for another Document cannot be
-    # re-served under Panel 1.11), so a registry entry would never be read back
-    # and, since every cookie-less ping is a new "user", would only leak the
-    # whole dashboard.  Cross-reload continuity comes from the diskcache layer
-    # (``load_state`` / ``save_state``) below.
-    saved = _session_mgr.load_state(user_id)
+
+def _loading_shell():
+    """Lightweight page served immediately: a spinner and a status message.
+
+    It is the *only* thing built before the client connects.  The real content
+    is created fresh inside it by :func:`_load_datastore_ui` and is never moved
+    out of another Page.
+    """
+    status = pn.pane.Markdown(
+        "**Loading saved state and repository metadata...**",
+        sizing_mode="stretch_width",
+        align="center",
+    )
+    main = pn.Column(
+        pn.indicators.LoadingSpinner(
+            value=True, color="primary", size=50, name="Loading..."
+        ),
+        status,
+        sizing_mode="stretch_both",
+        align="center",
+    )
+    sidebar = pn.Column(
+        pn.indicators.LoadingSpinner(
+            value=True, color="primary", size=50, name="Loading..."
+        )
+    )
+    page = pmui.Page(
+        title="DMS Datastore",
+        sidebar=[sidebar],
+        main=[main],
+        sidebar_width=400,
+        sidebar_open=False,
+        sidebar_variant="auto",
+        logo=_LOGO,
+    )
+    return page, status
+
+
+def _build_manager(user_id):
+    """Data work only: inventory, catalog, D-1641 references, water-year types.
+
+    Runs in a worker thread (see :func:`_load_datastore_ui`) so one slow build
+    does not stall the event loop for every other user.  It creates no Bokeh or
+    Panel models -- those are created on the document's thread afterwards.
+    """
     from dms_datastore_ui.d1641_standards import get_default_wyt_file
+
+    started = time.perf_counter()
+    saved = _session_mgr.load_state(user_id)
+    loaded = time.perf_counter()
     uimgr = DatastoreUIMgr(_REPO_DIR, wyt_file=get_default_wyt_file())
-    uimgr.show_reset_session_button = True
+    uimgr.show_reset_session_button = True  # reset button lives in the DataUI action row
     if saved:
         _restore(uimgr, saved)
-
-    ui = DataUI(
-        uimgr,
-        crs=ccrs.epsg(26910),
-        initial_map_extent=(-122.65, 37.55, -121.15, 38.75),
+    _dms_logger.info(
+        "Built DatastoreUIMgr in worker thread: saved state %.2fs, manager %.2fs",
+        loaded - started,
+        time.perf_counter() - loaded,
     )
-    template = ui.create_view(title="DMS Datastore")
-    template.logo = str(
-        Path(__file__).parent
-        / "dms_datastore_ui"
-        / "california-department-of-water-resources-logo.png"
-    )
+    return uimgr
 
-    def _save(event=None):
-        _session_mgr.save_state(user_id, _snapshot(uimgr, ui))
 
-    uimgr.param.watch(_save, "time_range")
-    if hasattr(ui, "display_table"):
-        ui.display_table.param.watch(_save, "selection")
+async def _load_datastore_ui(page, status, user_id):
+    """Fill the already-served shell *page* with the real application."""
+    try:
+        await asyncio.sleep(0)  # let the shell reach the browser first
+        status.object = (
+            "**Preparing repository inventory, catalog references, and "
+            "water-year types...**"
+        )
+        await asyncio.sleep(0)
+        queued = time.perf_counter()
+        uimgr = await asyncio.to_thread(_build_manager, user_id)
+        built = time.perf_counter()
 
-    template.servable(title="DMS Datastore")
+        status.object = "**Building the map, table, plot controls, and actions...**"
+        await asyncio.sleep(0)
+        # Bokeh/Panel models are created here, on the document's thread.
+        ui = DataUI(
+            uimgr,
+            crs=ccrs.epsg(26910),
+            initial_map_extent=(-122.65, 37.55, -121.15, 38.75),
+        )
+        ui.populate_page(page)
+        _dms_logger.info(
+            "Deferred load: worker thread round trip %.2fs, UI models %.2fs",
+            built - queued,
+            time.perf_counter() - built,
+        )
+
+        def _save(event=None):
+            _session_mgr.save_state(user_id, _snapshot(uimgr, ui))
+
+        uimgr.param.watch(_save, "time_range")
+        if hasattr(ui, "display_table"):
+            ui.display_table.param.watch(_save, "selection")
+    except Exception:
+        import traceback
+
+        _dms_logger.error("Loading the DMS Datastore UI failed:\n%s", traceback.format_exc())
+        status.object = (
+            "**The DMS Datastore could not be loaded.** Please reload the page; "
+            "if the problem persists, check the server logs."
+        )
+
+
+def make_newui_app():
+    # Serve a lightweight shell now; build the application after the client
+    # connects (so the browser shows a spinner instead of a blank page, and a
+    # ping that slips through never pays for a full build before responding).
+    #
+    # Nothing is stored in ``_session_mgr``'s in-memory registry: the content is
+    # rebuilt for every request, so an entry would never be read back and, since
+    # every cookie-less ping is a new "user", would only leak a whole dashboard.
+    # Cross-reload continuity comes from the diskcache layer
+    # (``load_state`` / ``save_state``).
+    user_id = _session_mgr.current_user_id
+    page, status = _loading_shell()
+
+    async def _on_load():
+        await _load_datastore_ui(page, status, user_id)
+
+    pn.state.onload(_on_load)
+    page.servable(title="DMS Datastore")
+
+
+def _start_data_version_refresher(repo_dir, interval=None):
+    """Keep the repository fingerprint memo warm from a background thread.
+
+    ``compute_data_version`` walks every repository file (~17 s for ~19k files
+    on a cold filesystem) and memoises the result for a few minutes.  Azure's
+    Always-On pings used to rebuild a whole session every ~5 minutes, which kept
+    the memo warm as a side effect; now that pings are answered without
+    building the app, the first real visitor after a quiet spell would pay for
+    the scan.  Refreshing it here moves that cost off every request.
+
+    Returns the ``threading.Event`` that stops the thread (used by tests).
+    """
+    import threading
+
+    from dms_datastore_ui import cache_snapshot
+
+    if interval is None:
+        interval = cache_snapshot._VERSION_TTL_SECONDS * 0.8
+    stop = threading.Event()
+
+    def _refresh():
+        while not stop.is_set():
+            try:
+                started = time.perf_counter()
+                cache_snapshot.compute_data_version(repo_dir, use_memo=False)
+                _dms_logger.info(
+                    "Refreshed repository data version in %.1fs", time.perf_counter() - started
+                )
+            except Exception:
+                _dms_logger.exception("Could not refresh the repository data version")
+            stop.wait(interval)
+
+    threading.Thread(target=_refresh, name="data-version-refresher", daemon=True).start()
+    return stop
 
 
 # ── [6] Entry point ───────────────────────────────────────────────────────────
@@ -185,6 +324,7 @@ def _serve(repo_dir: str, port: int, address: str, config: Optional[str]) -> Non
     apps = merge_plugin_apps(base_apps, plugin_regs, _dms_logger)
     static_dirs = merge_static_dirs(static_cfg, plugin_regs, _dms_logger)
     startup_summary(apps, static_dirs, _dms_logger)
+    _start_data_version_refresher(_REPO_DIR)
 
     pn.serve(
         apps,
