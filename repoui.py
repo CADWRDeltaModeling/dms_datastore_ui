@@ -35,9 +35,10 @@ if not getattr(_dvue_session_logger, "_dms_handler_installed", False):
 # per_app_patterns before BokehServer starts; pn.serve() ensures module-level
 # code runs exactly once.
 #
-# Two-layer persistence (both managed by SessionManager):
-#   Layer 1 — in-memory registry (same server process)
-#   Layer 2 — diskcache (server-restart fallback, persist=True)
+# Persistence: the user's UI state is stored in a diskcache keyed by the
+# ``dvue_user_id`` cookie (SessionManager.load_state/save_state, persist=True) and
+# restored on reload or after a server restart. The SessionManager's in-memory
+# registry is deliberately NOT used by this app (see make_newui_app).
 
 import panel as pn
 import panel_material_ui as pmui
@@ -338,13 +339,13 @@ def _serve(repo_dir: str, port: int, address: str, config: Optional[str]) -> Non
         allow_websocket_origin=["*"],
         keep_alive=30000,
         # Bounded (not Bokeh's 15s default, but not unbounded either): every
-        # cookie-less GET / (Azure Always-On ping, health check) spins up a
-        # full heavy DatastoreUIMgr session that never reconnects. A huge
-        # value here let those orphaned sessions accumulate forever, leaking
+        # cookie-less GET / that gets past the platform-ping short-circuit
+        # creates a (cheap) shell session that never reconnects. A huge
+        # value here let orphaned sessions accumulate forever, leaking
         # memory until the container was OOM-restarted -- killing every real
-        # user's connection at once. dvue's own session registry (see
-        # SessionManager) is what actually gives real users cross-reload
-        # continuity, so Bokeh's raw Document does not need to survive long.
+        # user's connection at once. Cross-reload continuity comes from the
+        # diskcache state keyed by the user cookie, so Bokeh's raw Document
+        # does not need to survive long.
         unused_session_lifetime_milliseconds=1_800_000,
         # Bokeh's default (300s) expires the reconnect token after a few
         # minutes idle; the browser's automatic reconnect then fails

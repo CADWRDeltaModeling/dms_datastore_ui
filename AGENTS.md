@@ -212,6 +212,17 @@ in [repoui.py](repoui.py) for why `pn.serve()` is required).
   `deploy_to_azure.ps1` sets them (while stopped, so no extra restart). `/ready`
   goes 200 after `_READY_CAP_SECONDS` (780 s) even if not warm: a broken warm-up
   must never become a restart loop; keep the cap below the start time limit.
+  Evidence (platform `docker.log`, `Site startup probe succeeded after ...`):
+  before the setting every start passed in 23-28 s; after it a deploy start took
+  123 s (2026-12-03 22:40 UTC) and a platform-initiated start 125 s (22:44), i.e.
+  visitors reach only a restored, warmed container. An in-place restart that keeps
+  the local cache passes in ~33 s (00:33 UTC). So early visitors do not duplicate
+  the warm-up build on Azure. Residual cases are runs without that gate (local
+  `python repoui.py`, or after the 780 s cap): the shared `lru_cache`s
+  (`_shared_inventory_snapshot`, `_shared_d1641_reference_templates`) are not
+  single-flight, and 4 simultaneous first calls parse the inventory 4 times
+  (0.4 s total, measured); the per-session catalog build is per-manager by design.
+  That cost is negligible, so no locking was added.
 - **One restart per deploy.** Every config write and every stop/start restarts the
   app and takes ~2 minutes. On 2026-12-03 a deploy followed five minutes later by a
   health-check config change produced overlapping containers, one of which
