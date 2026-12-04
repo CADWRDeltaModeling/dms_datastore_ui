@@ -230,9 +230,16 @@ in [repoui.py](repoui.py) for why `pn.serve()` is required).
   `DatastoreUIMgr._PERSIST_PARAMS`), DataUI view params
   (`DataUI._PERSIST_PARAMS`), selected row names, map filter, sidebar tab and the
   last few plots/tables opened from the action bar. On reload the manager params
-  are restored before the DataUI is built (`restore`) and the table, map and
-  plots after it (`restore_ui`, which waits a moment for the first client render
-  and then re-opens the plots in order); `attach_autosave` saves every change.
+  are restored before the DataUI is built (`restore`), the table, map and sidebar
+  tab before the page is attached (`restore_ui_before_render`), and the plots
+  after the browser reports the page rendered (`restore_ui_after_render`): a
+  zero-size `RenderProbe` in the page sets a param from the browser, which replaces
+  the old fixed 1.5 s sleep (if no report arrives within 10 s it replays anyway and
+  logs a warning). `DataUI.replay_plots` decides what is re-opened: `"last"`
+  (default: only the most recent plot, so a reload is not a multi-plot surprise),
+  `"all"` or `"off"`. The replay stops if the session is destroyed (another reload)
+  and autosave is paused while it runs, so a half-restored state is never saved;
+  `attach_autosave` saves every change.
   Reset Session clears the cookie, so it starts from scratch. A shared link wins
   over saved state: the app writes changed options into the URL, so a plain reload
   also has query params; the snapshot stores the app's params (`url`), and a URL
