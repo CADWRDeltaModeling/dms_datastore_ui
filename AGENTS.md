@@ -121,9 +121,8 @@ in [repoui.py](repoui.py) for why `pn.serve()` is required).
   ```
 - **Always On: On** (`alwaysOn`) — avoids cold-start/unload after inactivity.
 - If `numberOfWorkers` is ever raised above 1, also enable **ARR affinity**
-  so websocket reconnects route back to the instance holding the in-memory
-  session registry and local `.session_cache` diskcache (both are per-instance,
-  not shared across workers).
+  so websocket reconnects route back to the instance holding the local
+  `.session_cache` diskcache (per-instance, not shared across workers).
 - `repoui.py`'s `pn.serve()` call sets `session_token_expiration` to a large
   value (not Bokeh's 300s default) so idle browser tabs can still reconnect
   after the token would otherwise have expired. Keep this set on any future
@@ -234,11 +233,18 @@ in [repoui.py](repoui.py) for why `pn.serve()` is required).
   are restored before the DataUI is built (`restore`) and the table, map and
   plots after it (`restore_ui`, which waits a moment for the first client render
   and then re-opens the plots in order); `attach_autosave` saves every change.
-  Reset Session clears the cookie, so it starts from scratch. New persistent
+  Reset Session clears the cookie, so it starts from scratch. A shared link wins
+  over saved state: the app writes changed options into the URL, so a plain reload
+  also has query params; the snapshot stores the app's params (`url`), and a URL
+  whose params differ from that is a permalink, for which saved state is neither
+  restored nor overwritten until the visitor changes something
+  (`dvue.session_persistence.is_permalink`). A link's invalid Selector value is
+  ignored (never resets the current value); a valid one always applies. New persistent
   manager params must be plain values (bool/number/str/list) and listed in
-  `_PERSIST_PARAMS`. dvue's
-  `SessionManager` registry itself is bounded (`max_entries`, `registry_ttl`,
-  eviction on session destroy) for apps that do reuse it.
+  `_PERSIST_PARAMS`. This app does **not** use the `SessionManager` in-memory
+  registry at all (only `load_state`/`save_state`); that registry (bounded by
+  `max_entries`, `registry_ttl`, eviction on session destroy) remains in dvue for
+  other apps and nothing here depends on it.
 
 ## Testing
 
