@@ -154,13 +154,17 @@ in [repoui.py](repoui.py) for why `pn.serve()` is required).
      that are *not* recognised are logged (`cookie-less request to ... from
      User-Agent ...`) so new ones can be added via
      `install_session_handler(probe_user_agents=...)`.
-- **Shell first, content after the client connects.** `make_newui_app()` only
-  builds a lightweight `pmui.Page` (spinner + status text). The real app is
-  created in a `pn.state.onload` coroutine: `DatastoreUIMgr` (inventory, catalog,
+- **Shell first, content after the client connects.** `make_newui_app()` calls
+  dvue's `serve_shell_first` (`dvue/deferred.py`, shared with cdec_maps and
+  usgs_maps), which builds only a lightweight `pmui.Page` (spinner + status text).
+  The real app is created in a `pn.state.onload` coroutine: the app's
+  `before_build` hook (`_wait_for_cache_restore`) runs first, then
+  `DatastoreUIMgr` (inventory, catalog,
   D-1641 refs, CDEC water-year type fetch, saved-state load) runs in a worker
   thread via `asyncio.to_thread`, then `DataUI(...)` and
   `DataUI.populate_page(page)` create the Bokeh/Panel models on the document's
-  thread, fresh inside the served shell. Never build a second `pmui.Page` with
+  thread, fresh inside the served shell. Do not copy the loader back into
+  `repoui.py`; extend the dvue helper instead. Never build a second `pmui.Page` with
   `create_view()` and move its parts into the shell. Measured (Panel 1.11.1,
   Bokeh 3.10): the previous in-request build made `GET /` take ~17 s (blank page)
   while `/health` stayed fast, so the work did not block the event loop; the

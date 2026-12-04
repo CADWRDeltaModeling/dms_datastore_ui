@@ -50,15 +50,11 @@ from dms_datastore_ui.server_plugins import (
     merge_static_dirs,
     startup_summary,
 )
+from dvue.deferred import serve_shell_first
 from dvue.session_persistence import (
     install_session_handler,
     health_patterns,
     SessionManager,
-    snapshot as _snapshot,
-    restore as _restore,
-    restore_ui_before_render as _restore_ui_before_render,
-    restore_ui_after_render as _restore_ui_after_render,
-    attach_autosave as _attach_autosave,
 )
 
 install_session_handler()
@@ -108,8 +104,6 @@ _REPO_DIR = "continuous"
 # ── [5] App factories (called once per Bokeh session / browser tab) ──────────
 #
 # make_newui_app  → DataUI (new UI); reset button lives in the DataUI action row
-#
-# Registry key scheme: "{user_id}:newui"
 
 
 _LOGO = str(
@@ -119,67 +113,21 @@ _LOGO = str(
 )
 
 
-def _loading_shell():
-    """Lightweight page served immediately: a spinner and a status message.
-
-    It is the *only* thing built before the client connects.  The real content
-    is created fresh inside it by :func:`_load_datastore_ui` and is never moved
-    out of another Page.
-    """
-    status = pn.pane.Markdown(
-        "**Loading saved state and repository metadata...**",
-        sizing_mode="stretch_width",
-        align="center",
-    )
-    main = pn.Column(
-        pn.indicators.LoadingSpinner(
-            value=True, color="primary", size=50, name="Loading..."
-        ),
-        status,
-        sizing_mode="stretch_both",
-        align="center",
-    )
-    sidebar = pn.Column(
-        pn.indicators.LoadingSpinner(
-            value=True, color="primary", size=50, name="Loading..."
-        )
-    )
-    page = pmui.Page(
-        title="DMS Datastore",
-        sidebar=[sidebar],
-        main=[main],
-        sidebar_width=400,
-        sidebar_open=False,
-        sidebar_variant="auto",
-        logo=_LOGO,
-    )
-    return page, status
-
-
-def _build_manager(user_id):
+def _build_manager():
     """Data work only: inventory, catalog, D-1641 references, water-year types.
 
-    Runs in a worker thread (see :func:`_load_datastore_ui`) so one slow build
-    does not stall the event loop for every other user.  It creates no Bokeh or
-    Panel models -- those are created on the document's thread afterwards.
+    Runs in a worker thread (see :func:`dvue.deferred.populate_when_ready`) so one
+    slow build does not stall the event loop for every other user.  It creates no
+    Bokeh or Panel models -- those are created on the document's thread afterwards.
+    The user's saved state is restored by the same helper.
     """
     from dms_datastore_ui.d1641_standards import get_default_wyt_file
 
     started = time.perf_counter()
-    saved = _session_mgr.load_state(user_id)
-    loaded = time.perf_counter()
     uimgr = DatastoreUIMgr(_REPO_DIR, wyt_file=get_default_wyt_file())
     uimgr.show_reset_session_button = True  # reset button lives in the DataUI action row
-    uimgr._saved_state = saved or {}
-    if saved:
-        _restore(uimgr, saved)
-    _dms_logger.info(
-        "Built DatastoreUIMgr in worker thread: saved state %.2fs, manager %.2fs",
-        loaded - started,
-        time.perf_counter() - loaded,
-    )
+    _dms_logger.info("Built DatastoreUIMgr in worker thread in %.2fs", time.perf_counter() - started)
     return uimgr
-
 
 def _cache_restoring():
     """True while ``run_server.sh`` is restoring the cache snapshot."""
@@ -204,68 +152,38 @@ async def _wait_for_cache_restore(status, timeout=1200.0, poll=2.0):
         await asyncio.sleep(poll)
 
 
-async def _load_datastore_ui(page, status, user_id):
-    """Fill the already-served shell *page* with the real application."""
-    try:
-        await asyncio.sleep(0)  # let the shell reach the browser first
-        await _wait_for_cache_restore(status)
-        status.object = (
-            "**Preparing repository inventory, catalog references, and "
-            "water-year types...**"
-        )
-        await asyncio.sleep(0)
-        queued = time.perf_counter()
-        uimgr = await asyncio.to_thread(_build_manager, user_id)
-        built = time.perf_counter()
-
-        status.object = "**Building the map, table, plot controls, and actions...**"
-        await asyncio.sleep(0)
-        # Bokeh/Panel models are created here, on the document's thread.
-        ui = DataUI(
-            uimgr,
-            crs=ccrs.epsg(26910),
-            initial_map_extent=(-122.65, 37.55, -121.15, 38.75),
-        )
-        ui._before_attach = lambda: _restore_ui_before_render(ui, uimgr._saved_state)
-        ui.populate_page(page)
-        _dms_logger.info(
-            "Deferred load: worker thread round trip %.2fs, UI models %.2fs",
-            built - queued,
-            time.perf_counter() - built,
-        )
-        _restore_ui_after_render(ui, uimgr._saved_state)
-        _attach_autosave(
-            uimgr, ui, lambda state: _session_mgr.save_state(user_id, state)
-        )
-    except Exception:
-        import traceback
-
-        _dms_logger.error("Loading the DMS Datastore UI failed:\n%s", traceback.format_exc())
-        status.object = (
-            "**The DMS Datastore could not be loaded.** Please reload the page; "
-            "if the problem persists, check the server logs."
-        )
-
-
 def make_newui_app():
     # Serve a lightweight shell now; build the application after the client
     # connects (so the browser shows a spinner instead of a blank page, and a
     # ping that slips through never pays for a full build before responding).
+    # The shared loader lives in dvue (``dvue.deferred``).
     #
     # Nothing is stored in ``_session_mgr``'s in-memory registry: the content is
     # rebuilt for every request, so an entry would never be read back and, since
     # every cookie-less ping is a new "user", would only leak a whole dashboard.
     # Cross-reload continuity comes from the diskcache layer
-    # (``load_state`` / ``save_state``).
-    user_id = _session_mgr.current_user_id
-    page, status = _loading_shell()
-
-    async def _on_load():
-        await _load_datastore_ui(page, status, user_id)
-
-    pn.state.onload(_on_load)
-    page.servable(title="DMS Datastore")
-
+    # (``load_state`` / ``save_state``), driven by the same helper.
+    serve_shell_first(
+        "DMS Datastore",
+        _build_manager,
+        ui_class=DataUI,  # looked up here so tests can substitute it
+        ui_kwargs=dict(
+            crs=ccrs.epsg(26910),
+            initial_map_extent=(-122.65, 37.55, -121.15, 38.75),
+        ),
+        logo=_LOGO,
+        prepare_message=(
+            "Preparing repository inventory, catalog references, and water-year types..."
+        ),
+        build_message="Building the map, table, plot controls, and actions...",
+        error_message=(
+            "The DMS Datastore could not be loaded. Please reload the page; "
+            "if the problem persists, check the server logs."
+        ),
+        before_build=_wait_for_cache_restore,
+        session=_session_mgr,
+        log=_dms_logger,
+    )
 
 def _start_data_version_refresher(repo_dir, interval=None):
     """Keep the repository fingerprint memo warm from a background thread.
@@ -347,7 +265,7 @@ def _start_warm_up(poll=2.0, timeout=1200.0):
             stop.wait(poll)
         started = time.perf_counter()
         try:
-            _build_manager("")
+            _build_manager()
             _dms_logger.info("Warm-up built DatastoreUIMgr in %.1fs", time.perf_counter() - started)
             _WARM["done"] = True
         except Exception as exc:

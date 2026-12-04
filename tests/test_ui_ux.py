@@ -193,6 +193,7 @@ def fake_app(monkeypatch):
 
         def __init__(self, manager, **kwargs):
             self.manager = manager
+            self.kwargs = kwargs
             self.thread = threading.get_ident()
             self.populated = []
             self.created_views = 0
@@ -240,36 +241,23 @@ def fake_app(monkeypatch):
     return state
 
 
-def test_shell_is_served_before_anything_is_built(fake_app):
+def test_app_is_wired_through_the_shared_shell_first_loader(fake_app):
+    """Generic shell-first behaviour is tested in dvue (tests/test_deferred.py)."""
+    import cartopy.crs as ccrs
+
     fake_app.repoui.make_newui_app()
-
-    # Only the lightweight shell exists until the client connects.
-    assert fake_app.constructions == []
-    assert fake_app.instances == []
-    assert len(fake_app.onload) == 1
-
-
-def test_content_is_built_fresh_inside_the_served_shell(fake_app):
-    fake_app.repoui.make_newui_app()
+    assert fake_app.constructions == [] and fake_app.instances == []  # only the shell yet
     fake_app.run_onload()
 
-    assert len(fake_app.constructions) == 1
     (ui,) = fake_app.instances
     assert len(ui.populated) == 1
-    assert ui.created_views == 0  # no second Page whose parts get re-parented
-    assert isinstance(ui.populated[0], fake_app.repoui.pmui.Page)
+    assert ui.kwargs["crs"] == ccrs.epsg(26910)  # CRS must not change
+    assert ui.kwargs["initial_map_extent"] == (-122.65, 37.55, -121.15, 38.75)
+    assert fake_app.constructions[0][1].get("wyt_file")  # D-1641 / water-year types wired in
+    assert ui.manager.show_reset_session_button is True
 
 
-def test_data_work_runs_off_the_event_loop_but_models_stay_on_it(fake_app):
-    fake_app.repoui.make_newui_app()
-    loop_thread = threading.get_ident()  # asyncio.run uses this thread's loop
-    fake_app.run_onload()
-
-    assert fake_app.construct_threads[0] != loop_thread  # worker thread
-    assert fake_app.instances[0].thread == loop_thread  # models on the document thread
-
-
-def test_load_failure_is_reported_in_the_shell(fake_app, monkeypatch):
+def test_load_failure_is_reported_with_the_app_message(fake_app, monkeypatch):
     def boom(*args, **kwargs):
         raise RuntimeError("repository unavailable")
 
@@ -278,7 +266,6 @@ def test_load_failure_is_reported_in_the_shell(fake_app, monkeypatch):
     fake_app.run_onload()  # must not raise
 
     assert fake_app.instances == []
-
 
 def test_cookieless_requests_do_not_grow_the_session_registry(fake_app):
     """Each ping is a new uuid user; nothing may be retained per request."""
@@ -382,33 +369,3 @@ def test_data_version_refresher_keeps_the_scan_memo_warm(monkeypatch):
 
     assert len(calls) >= 3
     assert all(call == ("some/repo", False) for call in calls)  # bypass the memo
-
-
-def test_saved_time_range_is_restored_by_the_deferred_build(fake_app, monkeypatch, tmp_path):
-    """Reloading restores persisted state even though the build is deferred."""
-    import datetime as dt
-
-    import param
-
-    repoui = fake_app.repoui
-
-    class RealParamManager(param.Parameterized):
-        time_range = param.Tuple(default=(dt.datetime(2025, 1, 1), dt.datetime(2026, 1, 1)))
-        show_reset_session_button = False
-
-    class SameUserSessionManager(sp.SessionManager):
-        current_user_id = "returning-user"
-
-    session_mgr = SameUserSessionManager(persist=True, cache_dir=tmp_path)
-    session_mgr.save_state(
-        "returning-user",
-        {"time_range": ["2001-03-04T00:00:00", "2002-05-06T00:00:00"]},
-    )
-    monkeypatch.setattr(repoui, "_session_mgr", session_mgr)
-    monkeypatch.setattr(repoui, "DatastoreUIMgr", lambda *a, **k: RealParamManager())
-
-    repoui.make_newui_app()
-    fake_app.run_onload()
-
-    manager = fake_app.instances[0].manager
-    assert manager.time_range == (dt.datetime(2001, 3, 4), dt.datetime(2002, 5, 6))

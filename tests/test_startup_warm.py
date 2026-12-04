@@ -147,7 +147,7 @@ def test_warm_up_primes_the_caches_after_the_restore(repoui_module, monkeypatch)
     built = []
     restoring = {"on": True}
     monkeypatch.setattr(repoui_module, "_cache_restoring", lambda: restoring["on"])
-    monkeypatch.setattr(repoui_module, "_build_manager", lambda user_id: built.append(user_id))
+    monkeypatch.setattr(repoui_module, "_build_manager", lambda: built.append(True))
 
     stop = repoui_module._start_warm_up(poll=0.01)
     try:
@@ -158,13 +158,13 @@ def test_warm_up_primes_the_caches_after_the_restore(repoui_module, monkeypatch)
     finally:
         stop.set()
 
-    assert built == [""] and repoui_module._WARM["done"]
+    assert built == [True] and repoui_module._WARM["done"]
 
 
 def test_warm_up_failure_does_not_crash_the_app(repoui_module, monkeypatch):
     monkeypatch.setattr(repoui_module, "_cache_restoring", lambda: False)
 
-    def boom(user_id):
+    def boom():
         raise RuntimeError("share not mounted")
 
     monkeypatch.setattr(repoui_module, "_build_manager", boom)
