@@ -60,6 +60,10 @@ dms_datastore_ui = "dms_datastore_ui.cli:main"
 [project.entry-points."dvue.plugins"]
 dms_datastore_ui = "dms_datastore_ui.readers:register_readers"
 
+# Appears on dms_datastore_portal's landing page when that package is installed.
+[project.entry-points."dms_datastore_portal.apps"]
+dms_datastore_ui = "dms_datastore_ui.portal:DATASTORE_APP"
+
 [tool.setuptools]
 packages = ["dms_datastore_ui"]
 
