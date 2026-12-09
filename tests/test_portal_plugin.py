@@ -40,6 +40,10 @@ def test_settings_defaults_and_validation(clean, monkeypatch):
     with pytest.raises(ValueError):
         portal_app.settings(SimpleNamespace(config={"cache": "sometimes"}))
 
+    # An unquoted ``cache: off`` in YAML arrives as the boolean False.
+    assert portal_app.settings(SimpleNamespace(config={"cache": False}))["cache"] == "off"
+    assert portal_app.settings(SimpleNamespace(config={"cache": True}))["cache"] == "restore"
+
 
 def test_preload_raises_marker_and_exports_locations(clean, monkeypatch):
     ctx = ctx_for(clean, snapshot_dir=str(clean / "snaps"))

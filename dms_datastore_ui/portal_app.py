@@ -55,7 +55,9 @@ _BUILD_LOCK = threading.Lock()
 def settings(ctx=None) -> dict:
     """The app's resolved settings (see the module docstring)."""
     cfg = dict(getattr(ctx, "config", None) or {})
-    mode = str(cfg.get("cache", "restore")).lower()
+    raw = cfg.get("cache", "restore")
+    # YAML reads an unquoted ``off`` as False and ``on`` as True.
+    mode = "off" if raw is False else "restore" if raw is True else str(raw).lower()
     if mode not in CACHE_MODES:
         raise ValueError(f"cache must be one of {CACHE_MODES}, got {mode!r}")
     return {
