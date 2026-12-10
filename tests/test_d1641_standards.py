@@ -443,3 +443,13 @@ def test_fetch_current_wyt_uses_cache(tmp_path, monkeypatch):
     result = m.fetch_current_wyt(cache_dir=str(tmp_path))
     assert result["source"] == "wsi_cached"
     assert result["wyt"] == "BN"
+
+
+def test_supplement_fills_water_years_missing_from_wsihist_but_never_overrides_it():
+    from dms_datastore_ui.d1641_standards import get_default_wyt_file, read_hist_wateryear_types
+
+    df = read_hist_wateryear_types(get_default_wyt_file())
+    types = dict(zip(df["wy"].astype(int), df["sac_yrtype"]))
+    assert types[2025] == "AN"  # from WSIHIST
+    assert types[2026] == "AN"  # WSIHIST ends at 2025: the final May 1 forecast comes from the supplement
+    assert df["wy"].is_monotonic_increasing and df["wy"].is_unique

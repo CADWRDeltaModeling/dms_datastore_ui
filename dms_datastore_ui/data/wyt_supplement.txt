@@ -1,0 +1,8 @@
+# Final Sacramento Valley water year types that the bundled wsihist.txt (CDEC WSIHIST) does not have yet.
+#
+# CDEC publishes a water year in WSIHIST only some time after it ends, and its live WSI page shows only the
+# current year, so a finished year can fall in a gap.  D-1641 uses the May 1 forecast (50% exceedance) as the
+# year's final type.  Rows here fill the gap; a year that WSIHIST later includes is taken from WSIHIST.
+# Add a row each year (May onward) and remove nothing: wy,type,index_maf,source
+wy,sac_yrtype,sac_index,source
+2026,AN,7.81,CDEC WSI forecast as of May 1 2026 (final)

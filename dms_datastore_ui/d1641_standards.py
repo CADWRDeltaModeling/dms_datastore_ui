@@ -587,8 +587,31 @@ def read_hist_wateryear_types(fpath: str) -> pd.DataFrame:
         ],
         skiprows=14,
     )
+    df = _add_supplemental_wateryear_types(df)
     _wyt_hist_cache[cache_key] = df
     return df.copy()
+
+
+def _add_supplemental_wateryear_types(df: pd.DataFrame) -> pd.DataFrame:
+    """Add the years in ``data/wyt_supplement.txt`` that *df* (WSIHIST) does not have.
+
+    WSIHIST lags the end of a water year, and CDEC's live WSI page shows only the current one, so a
+    finished year can fall in a gap with no type -- and so no D-1641 standards.  A year that is in
+    *df* is never overridden.
+    """
+    path = _data_dir().parent / "wyt_supplement.txt"
+    try:
+        sup = pd.read_csv(path, comment="#")
+        sup = sup[["wy", "sac_yrtype"]].dropna()
+        sup["wy"] = sup["wy"].astype(int)
+    except Exception as exc:
+        logger.warning("Could not read the water year type supplement %s: %s", path, exc)
+        return df
+    have = set(pd.to_numeric(df["wy"], errors="coerce").dropna().astype(int))
+    sup = sup[~sup["wy"].isin(have)]
+    if sup.empty:
+        return df
+    return pd.concat([df, sup], ignore_index=True).sort_values("wy", kind="stable", ignore_index=True)
 
 
 def _read_regulations(fpath: str, df_wyt: pd.DataFrame) -> pd.DataFrame:
